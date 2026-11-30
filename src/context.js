@@ -7,7 +7,9 @@
 //
 //   1. PRUNE (no model call). Above PRUNE_AT of the window, the content of old
 //      tool results is replaced by a short note. The model can re-run the tool
-//      if it needs the output again.
+//      if it needs the output again. A result whose tool is expensive or not
+//      safe to repeat carries a `digest` instead (see pruneToolResults), and
+//      pruning shrinks it to that digest rather than erasing it.
 //   2. COMPACT (one model call). Above COMPACT_AT of the window, everything
 //      except the most recent messages is replaced by a summary that the model
 //      writes. A second compaction updates the first summary instead of
@@ -67,14 +69,23 @@ const forgetMeasurements = (messages) => messages.map(({ contextTokens, ...messa
 // The message itself stays, with its tool_call_id, because the API rejects a
 // tool call that has no matching result. Returns the very same array when
 // there is nothing to prune, so callers can tell nothing happened.
+//
+// "Run the tool again" is good advice for `read`, but bad advice for a tool
+// whose result records work that already happened (a sub-agent that spent
+// minutes on a task and merged its changes). Running that again would redo the
+// work. Such a result carries a `digest`: a short record of what was done and
+// how to get the full result back. Pruning keeps the digest instead of the
+// note. Like `contextTokens`, `digest` is bookkeeping and never goes over the
+// wire; while the result is unpruned, the model sees only `content`.
 export const pruneToolResults = (messages, keepRecent = KEEP_TOOL_RESULTS) => {
   const toolIndexes = messages.flatMap((m, i) => (m.role === 'tool' ? [i] : []));
   const old = new Set(toolIndexes.slice(0, Math.max(0, toolIndexes.length - keepRecent)));
-  const prunable = (m, i) => old.has(i) && m.content.length > PRUNED_NOTE.length;
+  const replacementFor = (m) => m.digest ?? PRUNED_NOTE;
+  const prunable = (m, i) => old.has(i) && m.content.length > replacementFor(m).length;
 
   if (!messages.some(prunable)) return messages;
   return forgetMeasurements(
-    messages.map((m, i) => (prunable(m, i) ? { ...m, content: PRUNED_NOTE } : m)),
+    messages.map((m, i) => (prunable(m, i) ? { ...m, content: replacementFor(m) } : m)),
   );
 };
 
@@ -120,7 +131,14 @@ const clip = (text, max) =>
 // to continue. Otherwise it may try to answer the user or call tools itself.
 const serialize = (message) => {
   if (message.role === 'tool') {
-    return `[tool result]\n${clip(message.content, MAX_TOOL_CHARS_IN_SUMMARY)}`;
+    // A digest is the part of a result that must survive, so it goes first
+    // and is never clipped (the content may be cut off after 2,000 characters).
+    // After pruning, the content *is* the digest, so it is not repeated.
+    const record = message.digest ? `[record of finished work] ${message.digest}` : null;
+    const body = message.content === message.digest
+      ? null
+      : clip(message.content, MAX_TOOL_CHARS_IN_SUMMARY);
+    return ['[tool result]', record, body].filter(Boolean).join('\n');
   }
   const calls = (message.tool_calls ?? []).map(
     (call) => `[tool call] ${call.function.name} ${call.function.arguments}`,
@@ -182,6 +200,8 @@ Exact file paths, function names, commands, error messages and values that will 
 Read: ...
 Modified: ...`;
 
+const hasRecords = (messages) => messages.some((m) => m.role === 'tool' && m.digest);
+
 export const buildSummaryPrompt = ({ previous, old, focus }) => {
   const { read, modified } = filesTouched(old);
   return [
@@ -193,6 +213,9 @@ export const buildSummaryPrompt = ({ previous, old, focus }) => {
     `<conversation>\n${old.map(serialize).join('\n\n')}\n</conversation>`,
     `Files read in this part: ${read.join(', ') || 'none'}\n` +
       `Files modified in this part: ${modified.join(', ') || 'none'}`,
+    hasRecords(old) &&
+      'Some tool results start with "[record of finished work]". That work is done and must ' +
+      'not be repeated. Copy every such record, word for word, into "Critical context".',
     `Use exactly this format:\n\n${SUMMARY_FORMAT}`,
     focus && `Pay special attention to: ${focus}`,
   ]

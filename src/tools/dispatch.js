@@ -9,6 +9,11 @@
 //
 // Whatever happens, we answer with exactly one "tool" message tagged with the
 // call's id. The API requires every tool call to get a matching result.
+//
+// A handler usually returns a string. It may instead return
+// { content, digest }: the digest is a short record that context pruning keeps
+// in place of the full content (see pruneToolResults in context.js). Tools
+// whose work must not be repeated, such as a sub-agent, use it.
 
 import { readFile, writeFile, editFile } from './fileTools.js';
 import { runBash } from './bash.js';
@@ -41,7 +46,12 @@ const parseArguments = (raw) => {
 
 export const createToolExecutor = ({ workspace, approve }) => async (toolCall) => {
   const { id, function: { name, arguments: rawArgs } } = toolCall;
-  const reply = (content) => ({ role: 'tool', tool_call_id: id, content: truncate(String(content)) });
+  const reply = (content, digest) => ({
+    role: 'tool',
+    tool_call_id: id,
+    content: truncate(String(content)),
+    ...(digest ? { digest: String(digest) } : {}),
+  });
 
   const handler = toolHandlers.get(name);
   if (!handler) return reply(`Error: unknown tool "${name}".`);
@@ -52,7 +62,10 @@ export const createToolExecutor = ({ workspace, approve }) => async (toolCall) =
   if (!(await approve(name, args))) return reply('The user denied this tool call.');
 
   try {
-    return reply(await handler(workspace, args));
+    const result = await handler(workspace, args);
+    return typeof result === 'object' && result !== null && 'content' in result
+      ? reply(result.content, result.digest)
+      : reply(result);
   } catch (error) {
     return reply(`Error: ${error.message}`);
   }

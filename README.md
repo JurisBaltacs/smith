@@ -296,7 +296,7 @@ cheapest first:
 
 | Above (of `CONTEXT_WINDOW`) | What happens                                                    | Costs       |
 | --------------------------- | --------------------------------------------------------------- | ----------- |
-| 50%                         | **Prune**: all but the newest 10 tool results become a short note | nothing     |
+| 50%                         | **Prune**: all but the newest 10 tool results become a short note (or their digest) | nothing     |
 | 85%                         | **Compact**: everything but the newest ~20k tokens becomes a summary | 1 model call |
 
 ```
@@ -314,6 +314,12 @@ they describe the old history. `toWireMessage` keeps this bookkeeping off the wi
 - **Never split a tool call from its result.** The API rejects a tool result
 whose call is missing, so pruning keeps the message (and its `tool_call_id`)
 and only replaces its content, and the summary never cuts just before a tool result.
+- **Some results must not be re-run.** The pruning note says "run the tool
+again", which is fine for `read` but wrong for a tool that records finished,
+expensive work (a sub-agent). Running it again would redo that work. Such a tool returns a
+short `digest` with its result. Pruning shrinks the result to the digest
+instead of the note, and compaction marks it as a record that the summary
+must copy into "Critical context". Like `contextTokens`, the digest is never sent to the API.
 - **Summaries are updated, not stacked.** A second compaction passes the
 first summary in as `<previous-summary>` and asks for an updated one. File
 paths are listed from the tool calls themselves, because they are what the

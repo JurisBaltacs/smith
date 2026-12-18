@@ -7,9 +7,9 @@
 //
 //   1. PRUNE (no model call). Above PRUNE_AT of the window, the content of old
 //      tool results is replaced by a short note. The model can re-run the tool
-//      if it needs the output again. A result whose tool is expensive or not
-//      safe to repeat carries a `digest` instead (see pruneToolResults), and
-//      pruning shrinks it to that digest rather than erasing it.
+//      if it needs the output again. The harness's own note (for example
+//      the list of helper agents) is refreshed at the top, so pruning a
+//      helper's result never makes the model forget the helper.
 //   2. COMPACT (one model call). Above COMPACT_AT of the window, everything
 //      except the most recent messages is replaced by a summary that the model
 //      writes. A second compaction updates the first summary instead of
@@ -33,6 +33,10 @@ const MAX_TOOL_CHARS_IN_SUMMARY = 2_000;
 
 export const SUMMARY_PREFIX =
   'The conversation before this point was compacted into the following summary:\n\n';
+// Starts the harness's own note: text the harness knows for certain, such as
+// the list of helper agents (see `note` below). It is rebuilt from scratch
+// each time, never passed to the summariser, so no model can drop or reword it.
+export const NOTE_HEADER = '[Kept by the harness, not summarised]\n';
 export const PRUNED_NOTE =
   '[Old tool output removed to save context. Run the tool again if you need it.]';
 
@@ -67,41 +71,70 @@ const forgetMeasurements = (messages) => messages.map(({ contextTokens, ...messa
 
 // Replaces the content of every tool result except the newest `keepRecent`.
 // The message itself stays, with its tool_call_id, because the API rejects a
-// tool call that has no matching result. Returns the very same array when
-// there is nothing to prune, so callers can tell nothing happened.
-//
-// "Run the tool again" is good advice for `read`, but bad advice for a tool
-// whose result records work that already happened (a sub-agent that spent
-// minutes on a task and merged its changes). Running that again would redo the
-// work. Such a result carries a `digest`: a short record of what was done and
-// how to get the full result back. Pruning keeps the digest instead of the
-// note. Like `contextTokens`, `digest` is bookkeeping and never goes over the
-// wire; while the result is unpruned, the model sees only `content`.
+// tool call that has no matching result. Results shorter than the note are
+// left alone. Returns the very same array when there is nothing to prune, so
+// callers can tell nothing happened.
 export const pruneToolResults = (messages, keepRecent = KEEP_TOOL_RESULTS) => {
   const toolIndexes = messages.flatMap((m, i) => (m.role === 'tool' ? [i] : []));
   const old = new Set(toolIndexes.slice(0, Math.max(0, toolIndexes.length - keepRecent)));
-  const replacementFor = (m) => m.digest ?? PRUNED_NOTE;
-  const prunable = (m, i) => old.has(i) && m.content.length > replacementFor(m).length;
+  const prunable = (m, i) => old.has(i) && m.content.length > PRUNED_NOTE.length;
 
   if (!messages.some(prunable)) return messages;
   return forgetMeasurements(
-    messages.map((m, i) => (prunable(m, i) ? { ...m, content: replacementFor(m) } : m)),
+    messages.map((m, i) => (prunable(m, i) ? { ...m, content: PRUNED_NOTE } : m)),
   );
+};
+
+// ---------------------------------------------------------------------------
+// The head: the summary and the harness's note
+// ---------------------------------------------------------------------------
+
+// After the system prompt there may be one message the harness wrote: the
+// summary of earlier compactions, the harness's note, or both, in that order.
+//
+//   [system, user(summary + note), ...]   after a compaction
+//   [system, user(note), user, ...]       after pruning, before any compaction
+const isHead = (message) =>
+  message?.role === 'user' &&
+  (message.content.startsWith(SUMMARY_PREFIX) || message.content.startsWith(NOTE_HEADER));
+
+// Returns how many messages sit at the front: the system prompt and the head.
+const headLength = (messages) => {
+  const system = messages[0]?.role === 'system' ? 1 : 0;
+  return isHead(messages[system]) ? system + 1 : system;
+};
+
+const NOTE_SEPARATOR = `\n\n${NOTE_HEADER}`;
+
+// The summary part of the head, without the note, or null if there is none.
+const summaryIn = (messages) => {
+  const head = messages[headLength(messages) - 1];
+  return isHead(head) && head.content.startsWith(SUMMARY_PREFIX)
+    ? head.content.slice(SUMMARY_PREFIX.length).split(NOTE_SEPARATOR)[0]
+    : null;
+};
+
+const buildHead = (summary, note) => {
+  const content = [summary && SUMMARY_PREFIX + summary, note && NOTE_HEADER + note]
+    .filter(Boolean)
+    .join('\n\n');
+  return content ? [{ role: 'user', content }] : [];
+};
+
+// Puts a fresh note in the head, replacing the old one and keeping the
+// summary. With no note, the old one is simply removed.
+export const refreshNote = (messages, note) => {
+  const system = messages[0]?.role === 'system' ? [messages[0]] : [];
+  return forgetMeasurements([
+    ...system,
+    ...buildHead(summaryIn(messages), note),
+    ...messages.slice(headLength(messages)),
+  ]);
 };
 
 // ---------------------------------------------------------------------------
 // Layer 2: compact into a summary
 // ---------------------------------------------------------------------------
-
-const isSummary = (message) =>
-  message?.role === 'user' && message.content.startsWith(SUMMARY_PREFIX);
-
-// The system prompt (and an earlier summary) sit at the front and are handled
-// separately. Returns how many messages that is.
-const headLength = (messages) => {
-  const system = messages[0]?.role === 'system' ? 1 : 0;
-  return isSummary(messages[system]) ? system + 1 : system;
-};
 
 // Where to cut: keep roughly `keepTokens` of the newest messages verbatim.
 // The kept part must not start with a tool result. Its tool call would be in
@@ -131,14 +164,7 @@ const clip = (text, max) =>
 // to continue. Otherwise it may try to answer the user or call tools itself.
 const serialize = (message) => {
   if (message.role === 'tool') {
-    // A digest is the part of a result that must survive, so it goes first
-    // and is never clipped (the content may be cut off after 2,000 characters).
-    // After pruning, the content *is* the digest, so it is not repeated.
-    const record = message.digest ? `[record of finished work] ${message.digest}` : null;
-    const body = message.content === message.digest
-      ? null
-      : clip(message.content, MAX_TOOL_CHARS_IN_SUMMARY);
-    return ['[tool result]', record, body].filter(Boolean).join('\n');
+    return `[tool result]\n${clip(message.content, MAX_TOOL_CHARS_IN_SUMMARY)}`;
   }
   const calls = (message.tool_calls ?? []).map(
     (call) => `[tool call] ${call.function.name} ${call.function.arguments}`,
@@ -200,8 +226,6 @@ Exact file paths, function names, commands, error messages and values that will 
 Read: ...
 Modified: ...`;
 
-const hasRecords = (messages) => messages.some((m) => m.role === 'tool' && m.digest);
-
 export const buildSummaryPrompt = ({ previous, old, focus }) => {
   const { read, modified } = filesTouched(old);
   return [
@@ -213,9 +237,6 @@ export const buildSummaryPrompt = ({ previous, old, focus }) => {
     `<conversation>\n${old.map(serialize).join('\n\n')}\n</conversation>`,
     `Files read in this part: ${read.join(', ') || 'none'}\n` +
       `Files modified in this part: ${modified.join(', ') || 'none'}`,
-    hasRecords(old) &&
-      'Some tool results start with "[record of finished work]". That work is done and must ' +
-      'not be repeated. Copy every such record, word for word, into "Critical context".',
     `Use exactly this format:\n\n${SUMMARY_FORMAT}`,
     focus && `Pay special attention to: ${focus}`,
   ]
@@ -226,27 +247,25 @@ export const buildSummaryPrompt = ({ previous, old, focus }) => {
 // Replaces everything between the system prompt and the cut point with one
 // summary message. `summarize` is a function (prompt -> summary text), so this
 // stays pure apart from what that function does, and tests can pass a fake.
+//
+// `note` is optional text the harness knows for certain, such as the list of
+// helper agents. It goes after the summary, behind NOTE_HEADER. The old note
+// is never shown to the summariser; a fresh one replaces it, so it never piles
+// up or goes stale.
 export const compactConversation = async (
   messages,
-  { summarize, keepTokens = KEEP_RECENT_TOKENS, focus },
+  { summarize, keepTokens = KEEP_RECENT_TOKENS, focus, note = null },
 ) => {
   const cut = findCutPoint(messages, keepTokens);
   if (cut === -1) return messages;
 
   const system = messages[0]?.role === 'system' ? [messages[0]] : [];
-  const head = headLength(messages);
-  const previous = head > system.length
-    ? messages[head - 1].content.slice(SUMMARY_PREFIX.length)
-    : null;
-
-  const summary = await summarize(
-    buildSummaryPrompt({ previous, old: messages.slice(head, cut), focus }),
-  );
-  return forgetMeasurements([
-    ...system,
-    { role: 'user', content: SUMMARY_PREFIX + summary },
-    ...messages.slice(cut),
-  ]);
+  const summary = await summarize(buildSummaryPrompt({
+    previous: summaryIn(messages),
+    old: messages.slice(headLength(messages), cut),
+    focus,
+  }));
+  return forgetMeasurements([...system, ...buildHead(summary, note), ...messages.slice(cut)]);
 };
 
 // ---------------------------------------------------------------------------
@@ -269,6 +288,9 @@ export const createContextManager = ({
   keepToolResults = KEEP_TOOL_RESULTS,
   // On a small window, keeping 20k tokens verbatim would leave no room to work.
   keepTokens = Math.min(KEEP_RECENT_TOKENS, Math.floor(contextWindow / 4)),
+  // () => text or null: the harness's note, asked for whenever history is
+  // rewritten (pruning or compaction), so it is always current then.
+  note = () => null,
 }) => {
   // The summary is written by the same model, with no tools on offer.
   const summarize = async (prompt) => {
@@ -281,7 +303,12 @@ export const createContextManager = ({
   };
 
   const compact = async (conversation, { focus, onEvent }) => {
-    const compacted = await compactConversation(conversation, { summarize, keepTokens, focus });
+    const compacted = await compactConversation(conversation, {
+      summarize,
+      keepTokens,
+      focus,
+      note: note(),
+    });
     if (compacted !== conversation) {
       onEvent({ type: 'context_compacted', before: countTokens(conversation), after: countTokens(compacted) });
     }
@@ -291,9 +318,11 @@ export const createContextManager = ({
   return async (conversation, { force = false, focus, onEvent = () => {} } = {}) => {
     if (force) return compact(conversation, { focus, onEvent });
 
-    const pruned = countTokens(conversation) > pruneAt * contextWindow
+    const blanked = countTokens(conversation) > pruneAt * contextWindow
       ? pruneToolResults(conversation, keepToolResults)
       : conversation;
+    // Pruning may have blanked a helper's result, so the note comes along.
+    const pruned = blanked === conversation ? conversation : refreshNote(blanked, note());
     if (pruned !== conversation) {
       onEvent({ type: 'context_pruned', before: countTokens(conversation), after: countTokens(pruned) });
     }

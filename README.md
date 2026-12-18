@@ -80,10 +80,12 @@ src/
 ├── index.js          Entry point: reads config, wires everything up, runs the chat REPL
 ├── config.js         Reads environment variables into a frozen config object
 ├── SYSTEM.md         The system prompt: the agent's "operating manual"
+├── SUBAGENT.md       The system prompt for read-only helper agents
 ├── model.js          The only code that talks to the LLM (one HTTP call)
 ├── agentLoop.js      THE LOOP: call model → run tools → repeat
 ├── approval.js       Asks the human before risky tool calls
 ├── context.js        Keeps the conversation inside the context window
+├── agents.js         Helper agents: spawn, wait, and the registry that tracks them
 └── tools/
     ├── schemas.js    JSON descriptions of the tools, sent to the model
     ├── dispatch.js   Turns a tool call into a real function call, safely
@@ -92,7 +94,8 @@ src/
     └── paths.js      Keeps file access inside the workspace
 test/
 ├── harness.test.js
-└── context.test.js
+├── context.test.js
+└── agents.test.js
 ```
 
 How the parts depend on each other:
@@ -296,7 +299,7 @@ cheapest first:
 
 | Above (of `CONTEXT_WINDOW`) | What happens                                                    | Costs       |
 | --------------------------- | --------------------------------------------------------------- | ----------- |
-| 50%                         | **Prune**: all but the newest 10 tool results become a short note (or their digest) | nothing     |
+| 50%                         | **Prune**: all but the newest 10 tool results become a short note | nothing     |
 | 85%                         | **Compact**: everything but the newest ~20k tokens becomes a summary | 1 model call |
 
 ```
@@ -314,12 +317,11 @@ they describe the old history. `toWireMessage` keeps this bookkeeping off the wi
 - **Never split a tool call from its result.** The API rejects a tool result
 whose call is missing, so pruning keeps the message (and its `tool_call_id`)
 and only replaces its content, and the summary never cuts just before a tool result.
-- **Some results must not be re-run.** The pruning note says "run the tool
-again", which is fine for `read` but wrong for a tool that records finished,
-expensive work (a sub-agent). Running it again would redo that work. Such a tool returns a
-short `digest` with its result. Pruning shrinks the result to the digest
-instead of the note, and compaction marks it as a record that the summary
-must copy into "Critical context". Like `contextTokens`, the digest is never sent to the API.
+- **The harness's own note.** Some facts the harness knows for certain, such
+as the list of helper agents (Part 5). The context manager takes a `note`
+function and, whenever it prunes or compacts, puts a fresh note right after
+the system prompt (after the summary, if there is one). The old note is
+replaced, never summarised, so it cannot pile up or be reworded by a model.
 - **Summaries are updated, not stacked.** A second compaction passes the
 first summary in as `<previous-summary>` and asks for an updated one. File
 paths are listed from the tool calls themselves, because they are what the
@@ -328,6 +330,57 @@ model most needs afterwards.
 answers "context length exceeded", the loop compacts and retries once.
 - **Nothing is lost by the caller.** Like everything else here, these are
 pure functions: they return a new array and leave the old one untouched.
+
+## Part 5: Helper agents (`agents.js`)
+
+The main agent can hand a self-contained task, such as "find every caller of
+`parse` and explain how it is used", to a **helper agent**. A helper is the
+same loop (`runAgentTurn`) started with a fresh conversation: its own system
+prompt (`SUBAGENT.md`), the task as its first message, its own context
+manager, and a read-only tool menu (`read`, plus a `bash` that only accepts
+commands that look at things). The main agent gets the helper's final answer,
+not the dozens of tool results it took to get there. That is the point:
+the main agent's context stays small.
+
+| Tool | What it does |
+| --- | --- |
+| `spawn_agent({ task, inputs })` | Starts a helper and returns its id **at once** |
+| `wait_agents({ ids, mode })` | Waits for `all` of them, or `any` one, and returns their results |
+| `agent_result({ id, offset })` | Shows a finished helper's result again, a page at a time |
+
+Details worth noticing:
+
+- **Parallel, without a parallel loop.** The loop still runs tool calls one
+by one (each one may need your approval). Because `spawn_agent` returns
+immediately, three spawns take a moment, and then the three helpers work
+at the same time until the main agent calls `wait_agents`.
+- **One registry knows every agent.** Its state changes only through events
+(`agent_spawned`, `agent_finished`) folded by a pure reducer, so a run's
+whole history is a list of events.
+- **Results move between helpers through the registry.** `inputs: ["1"]`
+puts helper 1's result into the new helper's brief. The main agent does not
+copy it through its own context.
+- **Pruning and compaction cannot make the main agent forget its helpers.**
+Whenever its history is pruned or compacted, an `## Agents` list built from
+the registry, not written by the model, goes at the top (Part 4's note): all
+running helpers and the 10 most recent finished ones, with their one-line
+summaries. So when an old `wait_agents` result becomes "run the tool again",
+the findings and the "do not start it again" warning are still in view.
+`spawn_agent` replies are shorter than the pruning note, so they are never pruned.
+- **Long results are paged, not cut.** The registry keeps a helper's whole
+answer. At most 8,000 characters enter the main agent's context at once, and
+a cut-off page ends with the exact `agent_result` call for the next one.
+- **A helper that runs out of steps still reports.** Its last words are
+usually a half-thought ("Now let me check parse.js"), so it gets one more
+model call asking for what it found so far. The result is marked `step_limit`.
+- **Approval follows the session's mode.** Starting a helper needs no
+approval, because helpers cannot change anything. Their `bash` calls are
+approved one by one, labelled with the asking agent, one question at a time.
+- **Nothing is left running.** If the main agent answers without waiting for
+a helper, the harness waits for it before showing the prompt again.
+
+Not yet: helpers that write (in their own git worktrees), helpers that start
+helpers, token budgets, cancellation and retries.
 
 ## Deliberately left out
 
@@ -354,6 +407,7 @@ user, so you are never asked about a command that will be rejected anyway.
 2. `src/tools/schemas.js`, then `src/tools/dispatch.js`: how tools are offered and run
 3. `src/model.js`: what one model call looks like on the wire
 4. `src/tools/bash.js`, `src/tools/paths.js` and `src/approval.js`: safety
-5. `src/index.js`: how it is all wired together
-6. `test/harness.test.js`: the loop running against a fake model
+5. `src/agents.js`: helper agents, built from the same loop
+6. `src/index.js`: how it is all wired together
+7. `test/harness.test.js`: the loop running against a fake model
 

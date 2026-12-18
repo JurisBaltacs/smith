@@ -57,48 +57,6 @@ test('prune: blanks old tool results, keeps their ids and the newest ones', () =
   assert.equal(pruneToolResults(pruned, 2), pruned, 'nothing left to prune: same array back');
 });
 
-test('prune: a result with a digest shrinks to the digest instead of the note', () => {
-  const digest = 'Agent 1.2 done: fixed tokenize() off-by-one, merged smith/1.2. Do not spawn again.';
-  const messages = longConversation(3);
-  const withDigest = messages.map((m) => (m.tool_call_id === 'c0' ? { ...m, digest } : m));
-  const pruned = pruneToolResults(withDigest, 1);
-  const tools = pruned.filter((m) => m.role === 'tool');
-
-  assert.deepEqual(tools.map((m) => m.content), [digest, PRUNED_NOTE, big(4_000)]);
-  assert.equal(pruneToolResults(pruned, 1), pruned, 'a digest is not pruned again');
-  assert.deepEqual(toWireMessage(tools[0]), { role: 'tool', tool_call_id: 'c0', content: digest },
-    'the digest field itself never goes over the wire');
-});
-
-test('compact: a digest reaches the summariser unclipped, marked as a record to keep', async () => {
-  const digest = 'Agent 1.2 done: merged smith/1.2.';
-  const messages = longConversation(6, 9_000)
-    .map((m) => (m.tool_call_id === 'c0' ? { ...m, digest } : m));
-  const prompts = [];
-  await compactConversation(messages, {
-    summarize: async (prompt) => { prompts.push(prompt); return 's'; },
-    keepTokens: 2_000,
-  });
-
-  assert.match(prompts[0], /\[record of finished work\] Agent 1\.2 done: merged smith\/1\.2\./);
-  assert.match(prompts[0], /Copy every such record, word for word/);
-
-  // Already pruned: the content is the digest, and it is not repeated.
-  const pruned = pruneToolResults(messages, 0);
-  await compactConversation(pruned, {
-    summarize: async (prompt) => { prompts.push(prompt); return 's'; },
-    keepTokens: 50, // pruned, the whole conversation is tiny
-  });
-  assert.equal(prompts[1].split(digest).length - 1, 1, 'digest appears exactly once');
-
-  // No digests: the prompt does not mention records at all.
-  await compactConversation(longConversation(6, 9_000), {
-    summarize: async (prompt) => { prompts.push(prompt); return 's'; },
-    keepTokens: 2_000,
-  });
-  assert.doesNotMatch(prompts[2], /record of finished work/);
-});
-
 test('cut point: never makes the kept part start with a tool result', () => {
   const messages = longConversation(6);
   for (const keep of [0, 500, 1_500, 3_000, 6_000]) {

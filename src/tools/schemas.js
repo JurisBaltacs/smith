@@ -28,8 +28,10 @@ const filePath = {
   description: 'Path to the file, relative to the workspace root.',
 };
 
+const readTool = defineTool('read', 'Read the contents of a file.', { filePath });
+
 export const toolSchemas = [
-  defineTool('read', 'Read the contents of a file.', { filePath }),
+  readTool,
 
   defineTool('write', 'Create a file, or overwrite it completely, with the given content.', {
     filePath,
@@ -51,5 +53,58 @@ export const toolSchemas = [
     'Run one allowlisted command (ls, cat, grep, git, npm, node, ...) in the workspace. ' +
       'No pipes, redirects, chaining, absolute paths or "..".',
     { command: { type: 'string', description: 'The command line to run, e.g. "npm test".' } },
+  ),
+];
+
+// The menu for read-only helpers (sub-agents): look, never touch.
+export const readOnlySchemas = [
+  readTool,
+  defineTool(
+    'bash',
+    'Run one read-only command in the workspace: ls, cat, head, tail, find, grep, wc, ' +
+      'or git status/log/diff/show/grep/ls-files/blame. No pipes, redirects, chaining, absolute paths or "..".',
+    { command: { type: 'string', description: 'The command line to run, e.g. "grep -rn parse src".' } },
+  ),
+];
+
+const agentId = { type: 'string', description: 'An agent id returned by spawn_agent, e.g. "1".' };
+
+// The main agent's extra tools for working with helpers (see agents.js).
+export const agentSchemas = [
+  defineTool(
+    'spawn_agent',
+    'Start a read-only helper agent with a fresh context on one self-contained task, such as ' +
+      'investigating a question or searching the code. It cannot change files. Returns its id ' +
+      'immediately and keeps working in the background: start several to work in parallel, ' +
+      'then collect their results with wait_agents.',
+    {
+      task: {
+        type: 'string',
+        description: 'A complete brief. The helper sees nothing of this conversation except this text.',
+      },
+      inputs: {
+        type: 'array',
+        items: agentId,
+        description: 'Ids of finished helpers whose results the new helper should build on. Can be empty.',
+      },
+    },
+  ),
+  defineTool(
+    'wait_agents',
+    'Wait for helpers to finish and get their results. mode "all" waits for every id; ' +
+      'mode "any" returns as soon as one of them has finished.',
+    {
+      ids: { type: 'array', items: agentId, description: 'The helpers to wait for.' },
+      mode: { type: 'string', enum: ['all', 'any'], description: 'Wait for all of them, or any one.' },
+    },
+  ),
+  defineTool(
+    'agent_result',
+    "Show a finished helper's result again. Long results come in pages; a page that is cut off " +
+      'ends with the exact call for the next one.',
+    {
+      id: agentId,
+      offset: { type: 'integer', description: 'Character to start from: 0 for the beginning.' },
+    },
   ),
 ];

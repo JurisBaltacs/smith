@@ -20,6 +20,15 @@ import { createContextManager } from './context.js';
 import { createAgents, runChildAgent } from './agents.js';
 
 const dim = (text) => `\x1b[2m${text}\x1b[0m`;
+
+// The start-up greeting: the message in the middle of a line of "=" signs that
+// spans the terminal. Plain text only: no colours and no screen clearing.
+const greeting = (message, columns = 80) => {
+  const text = ` ${message} `;
+  const left = Math.max(3, Math.floor((columns - text.length) / 2));
+  const right = Math.max(3, columns - text.length - left);
+  return '='.repeat(left) + text + '='.repeat(right) + '\n\n\n';
+};
 const preview = (text, lines = 8) => {
   const all = text.split('\n');
   return all.length > lines ? `${all.slice(0, lines).join('\n')}\n...` : text;
@@ -67,6 +76,13 @@ const createLineReader = (rl) => {
 };
 
 const main = async () => {
+  // Smith is meant to run inside ./sandbox.sh, whose container sets SMITH_SANDBOX.
+  // This is a reminder, not a security measure: it only stops an accidental
+  // unsandboxed start. SMITH_ALLOW_UNSANDBOXED=1 overrides it.
+  if (!process.env.SMITH_SANDBOX && !process.env.SMITH_ALLOW_UNSANDBOXED) {
+    console.error('smith runs inside a sandbox. Use ./sandbox.sh (or set SMITH_ALLOW_UNSANDBOXED=1).');
+    process.exit(1);
+  }
   const config = loadConfig();
   if (!config.apiKey) {
     console.error('Missing API_KEY. Copy .env.example to .env or export API_KEY.');
@@ -167,6 +183,7 @@ const main = async () => {
     return converse(next);
   };
 
+  console.log(greeting('Hello, world. I am Smith and I am finally ready.', stdout.columns));
   console.log(`smith: model ${config.model}, workspace ${config.workspace}, approval ${config.approvalMode}`);
   console.log('Type a task. /compact summarises the history, /clear resets it, /exit quits.');
   return converse(initialMessages);

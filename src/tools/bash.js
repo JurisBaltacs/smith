@@ -59,13 +59,44 @@ export const validateCommand = (command) => {
   return { ok: true, file, args };
 };
 
+// Read-only helpers (sub-agents) get a stricter check on top of the normal one:
+// only programs that look at things, only git subcommands that do not change
+// the repository, and no find or git options that write files or run programs.
+// Like the allowlist above, this is a best effort, not a sandbox.
+const READ_ONLY_COMMANDS = new Set([
+  'ls', 'pwd', 'echo', 'cat', 'head', 'tail', 'find', 'grep', 'wc', 'git', 'true', 'false', 'seq',
+]);
+const READ_ONLY_GIT = new Set(['status', 'log', 'diff', 'show', 'grep', 'ls-files', 'blame']);
+const WRITING_FIND_ARGS = /^-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/;
+// --output writes a file (git diff/log); -O opens matches with a program (git grep).
+const WRITING_GIT_ARGS = /^(--output|-O|--open-files-in-pager)/;
+
+export const validateReadOnlyCommand = (command) => {
+  const validation = validateCommand(command);
+  if (!validation.ok) return validation;
+  const { file, args } = validation;
+  const refuse = (reason) => ({ ok: false, reason: `${reason} (this agent is read-only)` });
+
+  if (!READ_ONLY_COMMANDS.has(file)) return refuse(`"${file}" can change things`);
+  if (file === 'git' && !READ_ONLY_GIT.has(args[0])) {
+    return refuse(`only git ${[...READ_ONLY_GIT].join(', ')} are allowed, as the first argument`);
+  }
+  if (file === 'git' && args.some((arg) => WRITING_GIT_ARGS.test(arg))) {
+    return refuse('git options that write files or run programs are not allowed');
+  }
+  if (file === 'find' && args.some((arg) => WRITING_FIND_ARGS.test(arg))) {
+    return refuse('find options that delete, write or run things are not allowed');
+  }
+  return validation;
+};
+
 const formatOutput = (exitCode, stdout, stderr) =>
   [`exit code: ${exitCode}`, stdout && `stdout:\n${stdout}`, stderr && `stderr:\n${stderr}`]
     .filter(Boolean)
     .join('\n');
 
-export const runBash = async (workspace, command) => {
-  const validation = validateCommand(command);
+export const runBash = async (workspace, command, validate = validateCommand) => {
+  const validation = validate(command);
   if (!validation.ok) return `Error: command rejected: ${validation.reason}`;
 
   try {

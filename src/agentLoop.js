@@ -28,6 +28,8 @@ export const runAgentTurn = async ({
   callModel,
   executeToolCall,
   maxSteps,
+  // The tool menu this agent is shown. Helpers get a smaller, read-only one.
+  tools = toolSchemas,
   // Keeps the conversation inside the context window (see context.js). The
   // default does nothing, so the loop also works without it.
   fitContext = async (conversation) => conversation,
@@ -38,12 +40,12 @@ export const runAgentTurn = async ({
   // once. Returns the conversation that was actually sent with the reply.
   const think = async (conversation) => {
     try {
-      return { sent: conversation, reply: await callModel(conversation, toolSchemas) };
+      return { sent: conversation, reply: await callModel(conversation, tools) };
     } catch (error) {
       if (!isContextOverflow(error)) throw error;
       const compacted = await fitContext(conversation, { force: true, onEvent });
       if (compacted === conversation) throw error; // nothing left to compact
-      return { sent: compacted, reply: await callModel(compacted, toolSchemas) };
+      return { sent: compacted, reply: await callModel(compacted, tools) };
     }
   };
 

@@ -35,20 +35,38 @@ of JSON. **The model requests; the harness decides.**
 
 ## Running it
 
-Requires Node.js 22 or newer. There is nothing to install.
+Requires Docker. Smith runs inside a container (see *The sandbox* below), so
+there is nothing to install on your machine. (`npm test` needs Node.js 22.)
 
 ```bash
 cp .env.example .env        # then put your API key in it
-npm start                   # runs the agent in this directory
+npm start                   # = ./sandbox.sh: runs the agent on this directory
 ```
 
-The agent works on the directory it is **started from** (the *workspace*). To
-point it at another project:
+The agent works on the **workspace** directory. To point it at another project:
 
 ```bash
-cd ~/some/project
-node --env-file=/path/to/smith/.env /path/to/smith/src/index.js
+./sandbox.sh ~/some/project
 ```
+
+### The sandbox
+
+The tool checks in `bash.js` and `paths.js` are not a sandbox: `node` or `npm`
+can still run anything. So `sandbox.sh` runs smith in a Docker container:
+
+- The only host directory it can change is the workspace, mounted at `/work`.
+  The smith source is mounted read-only at `/smith`, and so is `.git/hooks`
+  (hooks would run on your machine later).
+- The root filesystem is read-only, you are not root, all capabilities are
+  dropped, and your home directory does not exist inside it.
+- `.env` is hidden from the container's disk; its settings arrive as
+  environment variables instead.
+- The network stays open, because the model API needs it. Code in the
+  container could therefore send out anything it can read, including the API
+  key. Use a key with a spend limit.
+
+Starting `node src/index.js` directly is refused unless `SMITH_SANDBOX` is set
+(the container sets it). `SMITH_ALLOW_UNSANDBOXED=1` overrides this.
 
 Any provider with an OpenAI-compatible `/chat/completions` endpoint works
 (OpenAI, OpenRouter, a local Ollama at `http://localhost:11434/v1`, ...). Set
